@@ -466,6 +466,19 @@ export default function BookBoxAdminPage() {
     return `${year}-${month}-${day}`;
   }
 
+  function readLibraryDate(value: unknown): string | null {
+    if (value && typeof value === "object" && "toDate" in value &&
+        typeof (value as { toDate?: unknown }).toDate === "function") {
+      const date = (value as { toDate: () => Date }).toDate();
+      return Number.isNaN(date.getTime()) ? null : formatLocalDate(date);
+    }
+    if (typeof value === "string" && value.trim()) {
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? null : formatLocalDate(date);
+    }
+    return null;
+  }
+
   function beginEditDate(library: LibraryRow) {
     setEditingDateId(library.id);
     setDateDraft(library.updatedAt ?? "");
@@ -490,6 +503,7 @@ export default function BookBoxAdminPage() {
     setMessage("");
     try {
       await updateDoc(doc(db, "libraries", library.id), {
+        lastUpdated: Timestamp.fromDate(selectedDate),
         updatedAt: Timestamp.fromDate(selectedDate),
       });
       setLibraries((current) => current.map((item) =>
@@ -527,9 +541,7 @@ export default function BookBoxAdminPage() {
             typeof data.photoFile === "string" && data.photoFile
               ? data.photoFile
               : null,
-          updatedAt: data.updatedAt?.toDate
-            ? formatLocalDate(data.updatedAt.toDate())
-            : null,
+          updatedAt: readLibraryDate(data.lastUpdated) ?? readLibraryDate(data.updatedAt),
         };
       });
       rows.sort((a, b) => a.name.localeCompare(b.name));
