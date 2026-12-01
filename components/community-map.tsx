@@ -82,6 +82,14 @@ function calculateDistanceMeters(
   return earthRadiusMeters * angularDistance;
 }
 
+// Display only the calendar date; retain the original Firestore timestamp.
+function formatBookBoxDate(value: string | null | undefined): string {
+  if (!value) return "Not recorded";
+  // Existing library records store a locale-formatted date and time.
+  // For example: "10/4/2026, 2:09:38 PM".
+  return value.split(",")[0].trim() || "Not recorded";
+}
+
 function getSearchWords(value: string) {
   return value
     .normalize("NFD")
@@ -1137,7 +1145,7 @@ export function CommunityMap({
                             <p className="font-medium">
                               <span aria-hidden="true">🕒</span>{" "}
                               <span className="font-semibold">Last updated:</span>{" "}
-                              {selectedLibrary.lastUpdated}
+                              {formatBookBoxDate(selectedLibrary.lastUpdated)}
                             </p>
                             {"updatedBy" in selectedLibrary && selectedLibrary.updatedBy && (
                               <p className="mt-1 text-[11px] text-gray-500">
@@ -1296,7 +1304,7 @@ export function CommunityMap({
                 <p className="font-medium">
                   <span aria-hidden="true">🕒</span>{" "}
                   <span className="font-semibold">Last updated:</span>{" "}
-                  {selectedLibrary.lastUpdated}
+                  {formatBookBoxDate(selectedLibrary.lastUpdated)}
                 </p>
                 {"updatedBy" in selectedLibrary && selectedLibrary.updatedBy && (
                   <p className="kbs-box-status-by mt-1 text-xs text-gray-500">
