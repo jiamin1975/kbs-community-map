@@ -2,6 +2,7 @@ import OpenAI from "openai"
 import { zodTextFormat } from "openai/helpers/zod"
 import { NextResponse } from "next/server"
 import { z } from "zod"
+import sharp from "sharp"
 
 export const runtime = "nodejs"
 
@@ -33,14 +34,14 @@ const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 })
 
-async function recognizeBooks(imageDataUrl: string) {
+async function recognizeBooks(imageDataUrl: string, region: string) {
   return openai.responses.parse({
     model: "gpt-5.6-luna",
     input: [
       {
         role: "system",
         content:
-          "You identify visible books in photographs, especially SAT and AP study/prep books. Be conservative and never invent bibliographic details.",
+          "You carefully transcribe visible book spines and covers in photographs. Be exhaustive about readable titles, but never invent text or bibliographic details.",
       },
       {
         role: "user",
@@ -50,7 +51,9 @@ async function recognizeBooks(imageDataUrl: string) {
             text: `
 Analyze this image of a bookshelf or Little Free Library.
 
-Identify every book whose title is sufficiently visible.
+Identify every book whose title is sufficiently visible. Scan from left to right and top to bottom, including narrow vertical spines, tilted books, and horizontal stacks.
+
+This image shows: ${region}. Inspect every individual spine; do not stop after the most prominent books.
 
 Rules:
 - Do not guess a title from color, layout, or vague resemblance alone.
@@ -78,6 +81,7 @@ Rules:
         ],
       },
     ],
+    max_output_tokens: 3500,
     text: {
       format: zodTextFormat(
         BookRecognitionSchema,
@@ -150,57 +154,85 @@ export async function POST(request: Request) {
     }
 
     const imageBuffer = Buffer.from(await image.arrayBuffer())
-    const base64Image = imageBuffer.toString("base64")
-    const imageDataUrl = `data:${image.type};base64,${base64Image}`
 
-    let lastError: unknown = null
+    // Preserve the full view, then magnify overlapping vertical sections.
+    // This improves readability of small book-spine lettering.
+    const metadata = await sharp(imageBuffer).metadata()
+    const width = metadata.width ?? 0
+    const height = metadata.height ?? 0
+    const regions: Array<{ name: string; buffer: Buffer }> = [
+      { name: "the entire bookshelf", buffer: imageBuffer },
+    ]
 
-    for (let attempt = 1; attempt <= MAX_RECOGNITION_ATTEMPTS; attempt += 1) {
-      try {
-        const response = await recognizeBooks(imageDataUrl)
+    if (width >= 650 && height >= 250) {
+      const cropWidth = Math.ceil(width * 0.6)
+      const positions = [0, Math.max(0, width - cropWidth)]
+      for (const [index, left] of positions.entries()) {
+        const cropped = await sharp(imageBuffer)
+          .extract({ left, top: 0, width: cropWidth, height })
+          .resize({ width: Math.min(1800, cropWidth * 2), withoutEnlargement: false })
+          .jpeg({ quality: 90 })
+          .toBuffer()
+        regions.push({
+          name: index === 0 ? "the left portion of the bookshelf" : "the right portion of the bookshelf",
+          buffer: cropped,
+        })
+      }
+    }
 
-        if (!response.output_parsed) {
-          throw new Error(
-            "The model did not return a usable recognition result.",
-          )
-        }
+    type Recognized = z.infer<typeof BookRecognitionSchema>
+    const results: Recognized[] = []
+    const failures: string[] = []
 
-        return NextResponse.json(response.output_parsed)
-      } catch (error) {
-        lastError = error
-        console.error(
-          `Book recognition attempt ${attempt} failed:`,
-          error,
-        )
-
-        if (
-          attempt === MAX_RECOGNITION_ATTEMPTS ||
-          !isRetryableRecognitionError(error)
-        ) {
+    for (const region of regions) {
+      const url = `data:${region === regions[0] ? image.type : "image/jpeg"};base64,${region.buffer.toString("base64")}`
+      let completed = false
+      for (let attempt = 1; attempt <= MAX_RECOGNITION_ATTEMPTS; attempt += 1) {
+        try {
+          const response = await recognizeBooks(url, region.name)
+          if (!response.output_parsed) throw new Error("No usable recognition result.")
+          results.push(response.output_parsed)
+          completed = true
           break
+        } catch (error) {
+          console.error(`Book recognition (${region.name}), attempt ${attempt}:`, error)
+          if (attempt === MAX_RECOGNITION_ATTEMPTS || !isRetryableRecognitionError(error)) break
+        }
+      }
+      if (!completed) failures.push(region.name)
+    }
+
+    if (results.length === 0) {
+      return NextResponse.json(
+        { error: "We couldn't recognize books in this photo. Please try again." },
+        { status: 502 },
+      )
+    }
+
+    // Merge repeated titles detected in overlapping regions. Do not merge
+    // distinct copies with different editions or years.
+    const books = new Map<string, Recognized["books"][number]>()
+    const confidenceRank = { low: 0, medium: 1, high: 2 }
+    for (const result of results) {
+      for (const book of result.books) {
+        const normalizedTitle = book.title.toLocaleLowerCase().normalize("NFKC")
+          .replace(/[^\p{L}\p{N}]+/gu, " ").trim()
+        if (!normalizedTitle) continue
+        const key = `${normalizedTitle}|${(book.year ?? "").trim()}|${(book.edition ?? "").toLocaleLowerCase().trim()}`
+        const previous = books.get(key)
+        if (!previous || confidenceRank[book.confidence] > confidenceRank[previous.confidence]) {
+          books.set(key, book)
         }
       }
     }
 
-    if (lastError instanceof OpenAI.APIError) {
-      return NextResponse.json(
-        {
-          error:
-            "We couldn't recognize books in this photo. Please try the photo again.",
-          status: lastError.status,
-          code: lastError.code,
-        },
-        { status: lastError.status ?? 502 },
-      )
-    }
-
-    return NextResponse.json(
-      {
-        error:
-          "We couldn't recognize books in this photo. Please try the photo again.",
-      },
-      { status: 502 },
-    )
+    return NextResponse.json({
+      books: [...books.values()],
+      notes: [
+        ...results.map((result) => result.notes).filter(Boolean),
+        ...(failures.length ? [`Some regions could not be analyzed: ${failures.join(", ")}.`] : []),
+      ].join(" "),
+    })
   } catch (error) {
     console.error("Book recognition request failed:", error)
 
