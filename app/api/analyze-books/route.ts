@@ -2,7 +2,6 @@ import OpenAI from "openai"
 import { zodTextFormat } from "openai/helpers/zod"
 import { NextResponse } from "next/server"
 import { z } from "zod"
-import sharp from "sharp"
 
 export const runtime = "nodejs"
 
@@ -155,51 +154,35 @@ export async function POST(request: Request) {
 
     const imageBuffer = Buffer.from(await image.arrayBuffer())
 
-    // Preserve the full view, then magnify overlapping vertical sections.
-    // This improves readability of small book-spine lettering.
-    const metadata = await sharp(imageBuffer).metadata()
-    const width = metadata.width ?? 0
-    const height = metadata.height ?? 0
-    const regions: Array<{ name: string; buffer: Buffer }> = [
-      { name: "the entire bookshelf", buffer: imageBuffer },
+    // No native image-processing dependencies: compatible with Vercel's runtime.
+    // Analyze the full image in complementary passes, focusing attention on
+    // different portions without requiring server-side cropping.
+    const regions = [
+      "the entire bookshelf (inventory every readable spine)",
+      "the left half of the bookshelf (look carefully for titles missed in the first pass)",
+      "the right half of the bookshelf (look carefully for titles missed in the first pass)",
     ]
-
-    if (width >= 650 && height >= 250) {
-      const cropWidth = Math.ceil(width * 0.6)
-      const positions = [0, Math.max(0, width - cropWidth)]
-      for (const [index, left] of positions.entries()) {
-        const cropped = await sharp(imageBuffer)
-          .extract({ left, top: 0, width: cropWidth, height })
-          .resize({ width: Math.min(1800, cropWidth * 2), withoutEnlargement: false })
-          .jpeg({ quality: 90 })
-          .toBuffer()
-        regions.push({
-          name: index === 0 ? "the left portion of the bookshelf" : "the right portion of the bookshelf",
-          buffer: cropped,
-        })
-      }
-    }
+    const imageDataUrl = `data:${image.type};base64,${imageBuffer.toString("base64")}`
 
     type Recognized = z.infer<typeof BookRecognitionSchema>
     const results: Recognized[] = []
     const failures: string[] = []
 
     for (const region of regions) {
-      const url = `data:${region === regions[0] ? image.type : "image/jpeg"};base64,${region.buffer.toString("base64")}`
       let completed = false
       for (let attempt = 1; attempt <= MAX_RECOGNITION_ATTEMPTS; attempt += 1) {
         try {
-          const response = await recognizeBooks(url, region.name)
+          const response = await recognizeBooks(imageDataUrl, region)
           if (!response.output_parsed) throw new Error("No usable recognition result.")
           results.push(response.output_parsed)
           completed = true
           break
         } catch (error) {
-          console.error(`Book recognition (${region.name}), attempt ${attempt}:`, error)
+          console.error(`Book recognition (${region}), attempt ${attempt}:`, error)
           if (attempt === MAX_RECOGNITION_ATTEMPTS || !isRetryableRecognitionError(error)) break
         }
       }
-      if (!completed) failures.push(region.name)
+      if (!completed) failures.push(region)
     }
 
     if (results.length === 0) {
