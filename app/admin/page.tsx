@@ -9,6 +9,8 @@ import {
   getDocs,
   serverTimestamp,
   setDoc,
+  Timestamp,
+  updateDoc,
 } from "firebase/firestore";
 import {
   deleteObject,
@@ -32,6 +34,7 @@ type LibraryRow = {
   address: string;
   bookCount: number;
   photoFile: string | null;
+  updatedAt: string | null;
 };
 
 type OrphanRow = {
@@ -61,6 +64,9 @@ export default function BookBoxAdminPage() {
   const [query, setQuery] = useState("");
   const [loadingLibraries, setLoadingLibraries] = useState(true);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [editingDateId, setEditingDateId] = useState<string | null>(null);
+  const [dateDraft, setDateDraft] = useState("");
+  const [savingDateId, setSavingDateId] = useState<string | null>(null);
 
   const [orphans, setOrphans] = useState<OrphanRow[]>([]);
   const [checkingOrphans, setCheckingOrphans] = useState(false);
@@ -453,6 +459,54 @@ export default function BookBoxAdminPage() {
     }
   }
 
+  function formatLocalDate(date: Date): string {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+
+  function beginEditDate(library: LibraryRow) {
+    setEditingDateId(library.id);
+    setDateDraft(library.updatedAt ?? "");
+    setMessage("");
+  }
+
+  async function saveBookBoxDate(library: LibraryRow) {
+    if (!dateDraft || savingDateId) return;
+    const [year, month, day] = dateDraft.split("-").map(Number);
+    const selectedDate = new Date(year, month - 1, day, 12, 0, 0);
+    if (
+      selectedDate.getFullYear() !== year ||
+      selectedDate.getMonth() !== month - 1 ||
+      selectedDate.getDate() !== day ||
+      selectedDate.getTime() > Date.now()
+    ) {
+      setMessage("Please choose a valid date that is not in the future.");
+      return;
+    }
+
+    setSavingDateId(library.id);
+    setMessage("");
+    try {
+      await updateDoc(doc(db, "libraries", library.id), {
+        updatedAt: Timestamp.fromDate(selectedDate),
+      });
+      setLibraries((current) => current.map((item) =>
+        item.id === library.id ? { ...item, updatedAt: dateDraft } : item
+      ));
+      setEditingDateId(null);
+      setMessage(`Updated the date for "${library.name}" to ${dateDraft}.`);
+    } catch (error) {
+      console.error(error);
+      setMessage(error instanceof Error
+        ? `Could not save date: ${error.message}`
+        : "Could not save date.");
+    } finally {
+      setSavingDateId(null);
+    }
+  }
+
   async function loadLibraries() {
     setLoadingLibraries(true);
     try {
@@ -473,6 +527,9 @@ export default function BookBoxAdminPage() {
             typeof data.photoFile === "string" && data.photoFile
               ? data.photoFile
               : null,
+          updatedAt: data.updatedAt?.toDate
+            ? formatLocalDate(data.updatedAt.toDate())
+            : null,
         };
       });
       rows.sort((a, b) => a.name.localeCompare(b.name));
@@ -1117,8 +1174,48 @@ export default function BookBoxAdminPage() {
                     {library.bookCount} book
                     {library.bookCount === 1 ? "" : "s"} · {library.id}
                   </p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Last updated: {library.updatedAt ?? "Not recorded"}
+                  </p>
+                  {editingDateId === library.id && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <input
+                        type="date"
+                        aria-label={`Last verified date for ${library.name}`}
+                        value={dateDraft}
+                        max={formatLocalDate(new Date())}
+                        onChange={(event) => setDateDraft(event.target.value)}
+                        className="rounded-none border border-border bg-background px-2 py-2 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void saveBookBoxDate(library)}
+                        disabled={!dateDraft || savingDateId !== null}
+                        className="rounded-none bg-blue-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                      >
+                        {savingDateId === library.id ? "Saving…" : "Save Date"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingDateId(null)}
+                        disabled={savingDateId !== null}
+                        className="rounded-none border border-border px-3 py-2 text-sm"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
                 </div>
 
+                <div className="flex shrink-0 flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => beginEditDate(library)}
+                    disabled={savingDateId !== null || deletingId !== null}
+                    className="rounded-none border border-blue-600 px-3 py-2 text-sm font-semibold text-blue-600 disabled:opacity-50"
+                  >
+                    Edit Date
+                  </button>
                 <button
                   type="button"
                   onClick={() => void deleteBookBox(library)}
@@ -1127,6 +1224,7 @@ export default function BookBoxAdminPage() {
                 >
                   {deletingId === library.id ? "Deleting…" : "Delete"}
                 </button>
+                </div>
               </div>
             ))
           )}
